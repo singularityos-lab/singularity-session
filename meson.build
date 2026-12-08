@@ -40,11 +40,13 @@ install_data(
   install_dir: get_option('datadir') / 'singularity' / 'labwc',
 )
 
-install_data(
-  'scripts/migrate-labwc-rc.py',
-  install_dir: get_option('datadir') / 'singularity' / 'labwc',
-  install_mode: 'rwxr-xr-x',
-)
+if get_option('binary')
+  install_data(
+    'scripts/migrate-labwc-rc.py',
+    install_dir: get_option('datadir') / 'singularity' / 'labwc',
+    install_mode: 'rwxr-xr-x',
+  )
+endif
 
 systemd_dep = dependency('systemd', required: false)
 if systemd_dep.found()

@@ -1,0 +1,222 @@
+package singularity.session
+
+import linux
+import std.env
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn scratch(name String) String {
+    var base = "/tmp"
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match configured {
+        None: {}
+        Some(path): {
+            base = text.Copy(path)
+        }
+    }
+    const directory = base + "/session-" + name + "-" + format.U64(linux.MonotonicMicroseconds())
+    expect(sysfiles.MakeDirectories(directory))
+    directory
+}
+
+fn put(path String, value String) void {
+    match sysfiles.WriteAtomic(path, value, 420) {
+        Ok: {}
+        Err(reason): panic(reason)
+    }
+}
+
+fn ended(status i32, signal i32) linux.Ended {
+    linux.Ended { Process = 1 Code = status Signal = signal }
+}
+
+test "the program name chooses the role" {
+    expect(roleOf("singularity-labwc-session") == "compositor")
+    expect(roleOf("singularity-desktop-session") == "desktop")
+    expect(roleOf("singularity-shortcut") == "shortcut")
+    expect(roleOf("singularity-session") == "")
+}
+
+test "only plain action names reach the shell" {
+    expect(validAction("toggle-overview") && validAction("app:files") && validAction("a.b_c"))
+    expect(!validAction("") && !validAction("rm -rf") && !validAction("a;b") && !validAction("a/b"))
+}
+
+test "the layout follows the executable and the recorded libexec" {
+    const plain = LayoutAt("/opt/local/bin/singularity-session", "")
+    expect(plain.Bin == "/opt/local/bin" && plain.Prefix == "/opt/local")
+    expect(plain.Lib == "/opt/local/lib" && plain.Share == "/opt/local/share")
+    expect(plain.Libexec == "/opt/local/libexec")
+    const packaged = LayoutAt("/usr/bin/singularity-session", "/usr/lib/singularity")
+    expect(packaged.Libexec == "/usr/lib/singularity")
+}
+
+test "a GDM login wraps labwc, a busless one gets a session bus" {
+    var gdm = sysfiles.NoSettings()
+    gdm.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    gdm.Set("XDG_RUNTIME_DIR", "/nonexistent")
+    const direct = compositorWords(gdm, "/usr/bin/labwc", "/usr/bin/singularity-desktop-session")
+    expect(texts.Join(direct, " ") == "/usr/bin/labwc -S /usr/bin/singularity-desktop-session")
+}
+
+test "short or requested failures start recovery, a logout does not" {
+    expect(recoveryFailure(attempt { status = 1 lived = 4 asked = false }))
+    expect(!recoveryFailure(attempt { status = 1 lived = 40 asked = false }))
+    expect(!recoveryFailure(attempt { status = 0 lived = 1 asked = false }))
+    expect(!recoveryFailure(attempt { status = 143 lived = 1 asked = false }))
+    expect(recoveryFailure(attempt { status = 0 lived = 100 asked = true }))
+}
+
+test "a Safe Mode marker holds only for the build that wrote it" {
+    const state = scratch("marker")
+    var settings = sysfiles.NoSettings()
+    expect(!startsInSafeMode(settings, state, "one"))
+    expect(writeMarker(state, "one", "repeated-session-failure", 1, 2))
+    expect(matchesBuild(markerPath(state), "one"))
+    expect(startsInSafeMode(settings, state, "one"))
+    settings.Set("SINGULARITY_FORCE_NORMAL", "1")
+    expect(!startsInSafeMode(settings, state, "one"))
+    expect(!sysfiles.Exists(markerPath(state)))
+    var forced = sysfiles.NoSettings()
+    forced.Set("SINGULARITY_SAFE_MODE", "1")
+    expect(startsInSafeMode(forced, state, "two"))
+}
+
+test "Safe Mode keeps native rendering unless asked for software" {
+    var settings = sysfiles.NoSettings()
+    settings.Set("GSK_RENDERER", "cairo")
+    enterSafeMode(&settings, "/state", "Repeated startup failures")
+    expect(settings.Get("GSK_RENDERER") == "" && settings.Get("SINGULARITY_SAFE_MODE") == "1")
+    expect(settings.Get("SINGULARITY_SAFE_MODE_MARKER") == "/state/safe-mode")
+    var software = sysfiles.NoSettings()
+    software.Set("SINGULARITY_SAFE_MODE_SOFTWARE", "1")
+    enterSafeMode(&software, "/state", "Repeated startup failures")
+    expect(software.Get("GSK_RENDERER") == "cairo" && software.Get("LIBGL_ALWAYS_SOFTWARE") == "1")
+}
+
+test "the build identity changes with the binaries" {
+    const directory = scratch("build")
+    put(directory + "/shell", "one")
+    var binaries = texts.NewList()
+    binaries.Append(directory + "/shell")
+    const settings = sysfiles.NoSettings()
+    const first = buildIdentity(settings, binaries)
+    expect(first == buildIdentity(settings, binaries))
+    put(directory + "/shell", "a longer build")
+    expect(first != buildIdentity(settings, binaries))
+    var given = sysfiles.NoSettings()
+    given.Set("SINGULARITY_SESSION_BUILD_ID", "fixed")
+    expect(buildIdentity(given, binaries) == "fixed")
+}
+
+test "only the newest run logs are kept" {
+    const directory = scratch("runs")
+    var index = 0
+    while index < 11 {
+        put(directory + "/desktop-2026120" + format.I32(index) + "T000000Z-1-1.log", "")
+        index += 1
+    }
+    put(directory + "/other.log", "")
+    pruneRunLogs(directory, 8)
+    expect(sysfiles.ChildrenWith(directory, "desktop-").Len() == 8)
+    expect(!sysfiles.Exists(directory + "/desktop-20261200T000000Z-1-1.log"))
+    expect(sysfiles.Exists(directory + "/other.log"))
+}
+
+test "crashes lead to software rendering, then Safe Mode, then the end of the session" {
+    const state = scratch("crashes")
+    var settings = sysfiles.NoSettings()
+    settings.Set("GSK_RENDERER", "gl")
+    var supervisor = NewSupervisor(settings, "/usr/bin/singularity-desktop", state, "build")
+    supervisor.run = state + "/run.log"
+    expect(supervisor.crashed(1000, 134, 1) == -1)
+    expect(!supervisor.software)
+    expect(supervisor.crashed(2000, 134, 1) == -1)
+    expect(supervisor.software && supervisor.Settings.Get("GSK_RENDERER") == "cairo")
+    expect(supervisor.crashed(3000, 134, 1) == -1)
+    expect(supervisor.safe && supervisor.Settings.Get("SINGULARITY_SAFE_MODE") == "1")
+    expect(matchesBuild(markerPath(state), "build"))
+    expect(supervisor.crashed(4000, 134, 1) == -1)
+    expect(supervisor.crashed(5000, 134, 1) == -1)
+    expect(supervisor.crashed(6000, 134, 1) == -1)
+    expect(supervisor.crashed(7000, 134, 1) == 1)
+}
+
+test "a slow crash restarts the shell without changing the renderer" {
+    const state = scratch("slow")
+    var supervisor = NewSupervisor(sysfiles.NoSettings(), "/bin/false", state, "build")
+    supervisor.run = state + "/run.log"
+    expect(supervisor.crashed(1000, 1, 60) == -1)
+    expect(!supervisor.software && !supervisor.safe && supervisor.restartAt == 3000)
+}
+
+test "a live update reloads at once and a clean exit waits a second" {
+    const state = scratch("exits")
+    var supervisor = NewSupervisor(sysfiles.NoSettings(), "/bin/false", state, "build")
+    supervisor.shell = 1
+    expect(supervisor.shellEnded(ended(79, 0)) == -1)
+    expect(supervisor.restartAt <= milliseconds())
+    supervisor.shell = 1
+    expect(supervisor.shellEnded(ended(0, 0)) == -1)
+    expect(supervisor.restartAt > milliseconds())
+}
+
+test "a probe that times out counts as a missed answer" {
+    var supervisor = NewSupervisor(sysfiles.NoSettings(), "/bin/false", "/nonexistent", "b")
+    supervisor.probeEnded(ended(0, 9))
+    supervisor.probeEnded(ended(1, 0))
+    expect(supervisor.misses == 2)
+    supervisor.probeEnded(ended(0, 0))
+    expect(supervisor.misses == 0)
+}
+
+test "helpers are stopped only while they run what was recorded" {
+    const directory = scratch("helpers")
+    const self = myPid()
+    put(directory + "/7", format.I32(self) + " /usr/bin/singularity-desktop\n1 /sbin/init\n")
+    stopHelpersOf(directory, 7)
+    expect(!sysfiles.Exists(directory + "/7"))
+    expect(linux.Alive(self))
+}
+
+test "a shortcut reaches a listening socket" {
+    const directory = scratch("shortcut")
+    const path = directory + "/shortcuts.sock"
+    const listening = listenForShortcuts(path)
+    expect(listening >= 0)
+    expect(sendTo(path, "toggle-overview"))
+    match linux.Accept(listening) {
+        Ok(accepted): expect(readShortcut(accepted.Descriptor) == "toggle-overview")
+        Err(error): fail("no connection")
+    }
+    closeShortcuts(listening, path)
+    expect(!sysfiles.Exists(path))
+}
+
+test "the session bus path comes from the bus address" {
+    var settings = sysfiles.NoSettings()
+    settings.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/dbus-x,guid=1")
+    expect(sessionBusPath(settings) == "/tmp/dbus-x")
+    settings.Set("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=/tmp/x")
+    expect(sessionBusPath(settings) == "")
+}
+
+test "paths are prepended once" {
+    var settings = sysfiles.NoSettings()
+    prepend(&settings, "PATH", "/a")
+    prepend(&settings, "PATH", "/b")
+    prepend(&settings, "PATH", "/a")
+    appendPath(&settings, "PATH", "/c")
+    expect(settings.Get("PATH") == "/b:/a:/c")
+}
+
+test "virtual GPUs are told apart from hardware ones" {
+    expect(virtualGPUDriver("virtio_gpu") && virtualGPUDriver("simpledrm"))
+    expect(!virtualGPUDriver("i915"))
+    expect(hardwareGPUDriver("msm_dpu") && hardwareGPUDriver("amdgpu"))
+    expect(!hardwareGPUDriver("virtio_gpu"))
+}

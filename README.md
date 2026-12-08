@@ -4,37 +4,75 @@
 > Report bugs and request features in the
 > [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
 
-Session launchers and compositor configuration for the Singularity Desktop.
+The session program and compositor configuration for the Singularity Desktop.
 
-This holds the two static, self-locating launchers used by display managers
-and `labwc`, the seed `labwc` configuration, and the scripts that register the
-session with GDM.
+`singularity-session` is one program with three names, installed as links:
 
 - `singularity-labwc-session` is the entry point a display manager runs. It
-  starts `labwc` (optionally wrapped by `gdm-wayland-session`) with the
-  desktop session as its startup command.
-- `singularity-desktop-session` is started by `labwc` and brings up the shell,
-  the polkit agent, and the portal, then keeps the shell alive.
+  starts `labwc` (wrapped by `gdm-wayland-session` under GDM, or by
+  `dbus-run-session` when there is no session bus) with the desktop session
+  as its startup command. A compositor that fails within 30 seconds is
+  started again with software rendering, then in Safe Mode.
+- `singularity-desktop-session` is started by `labwc`. It prepares the
+  environment, starts the polkit agent, `ush-broker`, the portal and
+  `singularity-session.target`, and keeps the shell running.
+- `singularity-shortcut ACTION` passes a compositor key binding to the shell.
 
-Both derive their prefix (and `lib`/`share`) from their own install location,
-so they work from `/opt/local`, `/usr/local`, or `/usr` without modification.
-`singularity-desktop-session` gets its `libexecdir` from Meson at configure
-time instead, since a packager can point `-Dlibexecdir=` somewhere that isn't
-simply `<prefix>/libexec`.
+`singularity-session attach SOCKET` runs the desktop as a client of a
+compositor that is already running, for systems where the compositor is a
+system service.
 
-The desktop session records the processes it starts (shell, polkit agent,
-`ush-broker`) in `$XDG_RUNTIME_DIR/singularity-session-helpers/<launcher pid>`.
-A new launcher stops only the ones recorded by the launcher it replaces, after
-checking each pid still runs the recorded executable, and a launcher stops its
-own when it exits. Nothing is stopped by process name, so other sessions of
-the same user are left alone.
+### Keeping the shell running
+
+| The shell | The session |
+| --- | --- |
+| exits with 79 | restarts it at once (live update) |
+| exits with 0 | restarts it after a second |
+| crashes twice within 3 seconds of starting | restarts it with software rendering |
+| crashes 3 times within 5 minutes | restarts it in Safe Mode and records a marker |
+| fails within 3 seconds 5 times in a row | ends the session |
+| does not answer on the session bus 3 times, 30 seconds apart | aborts it for a core dump |
+
+The Safe Mode marker, `$XDG_STATE_HOME/singularity/safe-mode`, names the
+build that wrote it. The next session starts in Safe Mode only while the
+same binaries are installed; `SINGULARITY_FORCE_NORMAL=1` skips it.
+
+Each shell run writes its output to
+`$XDG_STATE_HOME/singularity/runs/desktop-<time>-<pid>-<run>.log`, and the
+eight newest are kept. Session events go to `desktop.log` and `labwc.log`
+in the same directory.
+
+### Paths
+
+The program derives its prefix (and `lib`/`share`) from its own location,
+so it works from `/opt/local`, `/usr/local`, `/usr` or a home prefix without
+modification. The libexec directory comes from
+`<prefix>/share/singularity/session.conf`, which Meson writes from
+`-Dlibexecdir=`.
+
+`SINGULARITY_LABWC_BINARY`, `SINGULARITY_DESKTOP_SESSION_BINARY` and
+`SINGULARITY_DESKTOP_BINARY` override the programs it starts.
+
+The desktop session records the processes it starts in
+`$XDG_RUNTIME_DIR/singularity-session-helpers/<session pid>`. A new session
+stops only the ones recorded by the session it replaces, after checking each
+pid still runs the recorded executable, and a session stops its own when it
+ends. Nothing is stopped by process name, so other sessions of the same user
+are left alone.
 
 ## Build & Install
+
+Building needs the [Foundation](https://github.com/mirkobrombin/foundation-lang)
+toolchain on `PATH`.
 
 ```sh
 meson setup build
 meson install -C build
+meson test -C build
 ```
+
+Packaging that builds the program itself passes `-Dbinary=false` and
+installs it as `<bindir>/singularity-session`.
 
 ## Register the session
 

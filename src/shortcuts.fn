@@ -1,0 +1,169 @@
+package singularity.session
+
+import dbus
+import linux
+import std.bytes
+import std.io
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn sharedShortcutSocket() String {
+    "/run/singularity/shortcuts.sock"
+}
+
+fn userShortcutSocket() String {
+    const runtime = runtimeOf(processEnvironment())
+    runtime + "/singularity-shortcuts.sock"
+}
+
+// Places the shortcut socket where the compositor can reach it: the shared
+// directory when a system compositor runs under its own user, otherwise
+// the runtime directory of the session.
+fn shortcutSocket() String {
+    if sysfiles.Exists("/run/singularity") && linux.Writable("/run/singularity") {
+        return sharedShortcutSocket()
+    }
+    userShortcutSocket()
+}
+
+fn validAction(shortcut String) bool {
+    const size = text.ByteLen(shortcut)
+    if size == 0 || size > 128 return false
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(shortcut, at)
+        at += 1
+        const letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+        const digit = code >= 48 && code <= 57
+        const mark = code == 95 || code == 58 || code == 46 || code == 45
+        if !letter && !digit && !mark return false
+    }
+    true
+}
+
+task shellCall($socket String, $member String, $argument String) i32 {
+    const connecting = spawn dbus.Connect($socket)
+    const connected = $connecting.wait()
+    const connection = connected else {
+        return 2
+    }
+    var call = if member == "GetActive" {
+        dbus.NewMethodCall(
+            "dev.sinty.desktop",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "GetActive"
+        )
+    } else {
+        dbus.NewMethodCall(
+            "dev.sinty.desktop",
+            "/dev/sinty/desktop/Shortcuts",
+            "dev.sinty.desktop.Shortcuts",
+            "ExecuteAction"
+        )
+    }
+    if argument != "" {
+        const created = dbus.NewEncoder()
+        const encoder = match created {
+            None: {
+                return 2
+            }
+            Some(found): found
+        }
+        var body = encoder
+        body.String(argument)
+        discard call.SetArguments("s", $body)
+    }
+    const calling = spawn dbus.Call($connection, $call)
+    const outcome = $calling.wait()
+    const dbus.Outcome { Connection Value } = outcome
+    const reply = Value else {
+        return 2
+    }
+    if reply.IsReturn() return 0
+    1
+}
+
+fn callShell(socket String, member String, argument String) i32 {
+    const calling = spawn shellCall(text.Copy(socket), text.Copy(member), text.Copy(argument))
+    const status = $calling.wait()
+    status
+}
+
+fn listenForShortcuts(path String) i32 {
+    if !sysfiles.Exists(sysfiles.Parent(path)) return -1
+    discard linux.RemovePath(path)
+    const listening = linux.ListenLocal(path) else {
+        return -1
+    }
+    if path == sharedShortcutSocket() {
+        const group = sysfiles.GroupID("singularity-session")
+        if group >= 0 {
+            discard linux.ChangeOwner(path, -1, group)
+        }
+        discard linux.ChangeMode(path, 432)
+        return listening
+    }
+    discard linux.ChangeMode(path, 384)
+    listening
+}
+
+fn closeShortcuts(listening i32, path String) void {
+    if listening < 0 return
+    linux.CloseDescriptor(listening)
+    discard linux.RemovePath(path)
+}
+
+fn readShortcut(connection i32) String {
+    const poller = linux.NewPoller() else {
+        return ""
+    }
+    discard poller.Watch(connection, 1)
+    const ready = poller.Wait(2000) else {
+        return ""
+    }
+    if ready.TimedOut return ""
+    const data = linux.ReadSome(connection, 256) else {
+        return ""
+    }
+    texts.TrimSpace(texts.Split(texts.Lossy(data), 10).At(0))
+}
+
+fn relayShortcut(connection i32, bus String) void {
+    const handler = linux.Fork() else {
+        linux.CloseDescriptor(connection)
+        return
+    }
+    if handler != 0 {
+        linux.CloseDescriptor(connection)
+        return
+    }
+    const shortcut = readShortcut(connection)
+    if bus == "" || !validAction(shortcut) {
+        linux.ExitNow(1)
+        return
+    }
+    discard callShell(bus, "ExecuteAction", shortcut)
+    linux.ExitNow(0)
+}
+
+fn sendTo(path String, shortcut String) bool {
+    const connected = linux.ConnectLocal(path, 1000) else {
+        return false
+    }
+    discard linux.WriteAll(connected, bytes.FromText(shortcut + "\n"))
+    linux.CloseDescriptor(connected)
+    true
+}
+
+fn sendShortcut(shortcut String) i32 {
+    if !validAction(shortcut) {
+        discard io.WriteStderrText("singularity-shortcut: not an action: " + shortcut + "\n")
+        return 2
+    }
+    if sendTo(sharedShortcutSocket(), shortcut) return 0
+    if sendTo(userShortcutSocket(), shortcut) return 0
+    1
+}

@@ -1,2 +1,2 @@
-option('launchers', type: 'boolean', value: true,
-  description: 'Install the shell session launchers')
+option('binary', type: 'boolean', value: true,
+  description: 'Build singularity-session with the Foundation toolchain; turn off when the packaging builds it')

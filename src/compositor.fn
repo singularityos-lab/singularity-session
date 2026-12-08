@@ -1,0 +1,208 @@
+package singularity.session
+
+import linux
+import std.format
+import std.text
+import sysfiles
+import texts
+
+struct attempt {
+    status i32
+    lived i64
+    asked bool
+}
+
+fn privateRuntime(&settings sysfiles.Settings) void {
+    const runtime = settings.Get("XDG_RUNTIME_DIR")
+    if runtime != "" && sysfiles.Exists(runtime) && linux.Writable(runtime) return
+    const fallback = "/tmp/singularity-run-" + format.U32(linux.UserId())
+    discard sysfiles.MakeDirectories(fallback)
+    discard linux.ChangeMode(fallback, 448)
+    settings.Set("XDG_RUNTIME_DIR", fallback)
+}
+
+fn compositorEnvironment(&settings sysfiles.Settings, layout Layout) void {
+    prepend(&settings, "PATH", layout.Bin)
+    prepend(&settings, "LD_LIBRARY_PATH", layout.Lib)
+    settings.Set("SINGULARITY_BLUR_ENABLED", "1")
+    settings.Set("GTK_USE_PORTAL", "1")
+    privateRuntime(&settings)
+    const drivers = cardDrivers("")
+    var index = 0
+    while index < drivers.Len() {
+        const driver = drivers.At(index)
+        index += 1
+        if !virtualGPUDriver(driver) continue
+        if settings.Get("WLR_NO_HARDWARE_CURSORS") == "" {
+            settings.Set("WLR_NO_HARDWARE_CURSORS", "1")
+        }
+        break
+    }
+    const console = sysfiles.ReadSettings("/etc/vconsole.conf")
+    if console.Get("XKBLAYOUT") != "" {
+        settings.Set("XKB_DEFAULT_LAYOUT", console.Get("XKBLAYOUT"))
+    }
+    if console.Get("XKBVARIANT") != "" {
+        settings.Set("XKB_DEFAULT_VARIANT", console.Get("XKBVARIANT"))
+    }
+}
+
+fn compositorWords(settings sysfiles.Settings, labwc String, desktop String) texts.List {
+    var words = texts.NewList()
+    const gdm = "/usr/libexec/gdm-wayland-session"
+    if settings.Get("GDM_SESSION_DBUS_ADDRESS") != "" && sysfiles.Exists(gdm) {
+        words.Append(text.Copy(gdm))
+    }
+    const bus = runtimeOf(settings) + "/bus"
+    const wrapper = linux.FindProgram("dbus-run-session")
+    const busless = settings.Get("DBUS_SESSION_BUS_ADDRESS") == "" && !sysfiles.Exists(bus)
+    if words.Len() == 0 && busless && wrapper != "" {
+        words.Append(text.Copy(wrapper))
+        words.Append("--")
+    }
+    words.Append(text.Copy(labwc))
+    words.Append("-S")
+    words.Append(text.Copy(desktop))
+    words
+}
+
+fn superviseChild(program linux.Program) Result<i32, String> {
+    const signals = linux.WatchSignals("1 2 15 17") else {
+        return .Err("cannot watch signals")
+    }
+    const child = linux.Start(program) else error {
+        return .Err("cannot start " + program.Path + ": " + linux.Describe(error))
+    }
+    const poller = linux.NewPoller() else {
+        return .Err("cannot wait for signals")
+    }
+    discard poller.Watch(signals, 1)
+    while true {
+        discard poller.Wait(-1)
+        var draining = true
+        while draining {
+            const arrived = linux.NextSignal(signals) else {
+                draining = false
+                continue
+            }
+            if arrived.Number == 0 {
+                draining = false
+                continue
+            }
+            if arrived.Number != 17 {
+                discard linux.Signal(child, 15)
+                continue
+            }
+            const ended = linux.Collect(child) else {
+                continue
+            }
+            if ended.Any() return .Ok(exitStatus(ended))
+        }
+    }
+    .Ok(1)
+}
+
+struct ladder {
+    settings sysfiles.Settings
+    words texts.List
+    log String
+    state String
+    build String
+
+    fn run(&self, label String) attempt {
+        const started = milliseconds()
+        var program = linux.NewProgram(self.words.At(0), vector(self.words))
+        program.Environment = environmentBlock(self.settings)
+        const sink = match linux.OpenToAppend(self.log) {
+            Ok(found): found
+            Err(error): -1
+        }
+        program.Output = sink
+        program.Error = sink
+        const status = match superviseChild(program) {
+            Ok(value): value
+            Err(reason): {
+                appendLine(self.log, reason)
+                1
+            }
+        }
+        if sink >= 0 {
+            linux.CloseDescriptor(sink)
+        }
+        const lived = (milliseconds() - started) / 1000
+        const request = requestPath(self.state)
+        const asked = matchesBuild(request, self.build)
+        if sysfiles.Exists(request) {
+            discard linux.RemovePath(request)
+        }
+        appendLine(
+            self.log,
+            label + " exited rc=" + format.I32(status) + " after " + format.I64(lived) + "s"
+        )
+        attempt { status = status lived = lived asked = asked }
+    }
+
+    fn safeMode(&self) i32 {
+        const state = text.Copy(self.state)
+        enterSafeMode(&self.settings, state, "Repeated startup failures")
+        appendLine(self.log, "starting Safe Mode; persisted settings remain writable")
+        self.run("Safe Mode session").status
+    }
+}
+
+fn recoveryFailure(result attempt) bool {
+    if result.asked return true
+    const status = result.status
+    status != 0 && status != 130 && status != 143 && result.lived < 30
+}
+
+fn runCompositor() i32 {
+    const layout = currentLayout()
+    var settings = processEnvironment()
+    compositorEnvironment(&settings, layout)
+    const state = stateDirectory(settings)
+    discard sysfiles.MakeDirectories(state)
+    const log = state + "/labwc.log"
+    rotate(log)
+    const labwc = layout.Program(settings, "labwc", "SINGULARITY_LABWC_BINARY")
+    const desktop = layout.DesktopSession(settings)
+    var binaries = texts.NewList()
+    binaries.Append(text.Copy(labwc))
+    binaries.Append(text.Copy(desktop))
+    binaries.Append(layout.Program(settings, "singularity-desktop", "SINGULARITY_DESKTOP_BINARY"))
+    const build = buildIdentity(settings, binaries)
+    settings.Set("SINGULARITY_SESSION_BUILD_ID", build)
+    var steps = ladder {
+        settings = copiedSettings(settings)
+        words = compositorWords(settings, labwc, desktop)
+        log = text.Copy(log)
+        state = text.Copy(state)
+        build = text.Copy(build)
+    }
+    if settings.Get("SINGULARITY_SAFE_MODE") == "1" return steps.safeMode()
+    const request = requestPath(state)
+    if matchesBuild(request, build) {
+        discard linux.RemovePath(request)
+        discard writeMarker(state, build, "repeated-session-failure", 1, 0)
+        return steps.safeMode()
+    }
+    if sysfiles.Exists(request) {
+        discard linux.RemovePath(request)
+    }
+    if startsInSafeMode(settings, state, build) return steps.safeMode()
+    leaveSafeMode(&steps.settings)
+    const normal = steps.run("normal compositor session")
+    if !recoveryFailure(normal) return normal.status
+    appendLine(
+        log,
+        "early compositor failure; retrying with software rendering " +
+        "(GSK_RENDERER=cairo, WLR_RENDERER=pixman)"
+    )
+    softwareRendering(&steps.settings)
+    const software = steps.run("software compositor session")
+    if !recoveryFailure(software) return software.status
+    if !writeMarker(state, build, "repeated-session-failure", software.status, software.lived) {
+        appendLine(log, "could not persist Safe Mode marker at " + markerPath(state))
+    }
+    steps.safeMode()
+}

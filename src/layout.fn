@@ -1,0 +1,114 @@
+package singularity.session
+
+import linux
+import std.text
+import sysfiles
+import texts
+
+// Where the session is installed, derived from its own executable so the
+// same binary works from /usr, /usr/local, /opt/local or a home prefix.
+struct Layout {
+    Bin String
+    Prefix String
+    Lib String
+    Share String
+    Libexec String
+
+    // Finds a helper the way packagers place it: libexec first, then next
+    // to the session, then on PATH.
+    fn Helper(self, name String) String {
+        if sysfiles.Exists(self.Libexec + "/" + name) return self.Libexec + "/" + name
+        if sysfiles.Exists(self.Bin + "/" + name) return self.Bin + "/" + name
+        const found = linux.FindProgram(name)
+        if found != "" return found
+        self.Libexec + "/" + name
+    }
+
+    // Finds a program installed with the desktop: next to the session,
+    // then on PATH. An environment override wins.
+    fn Program(self, settings sysfiles.Settings, name String, override String) String {
+        const chosen = settings.Get(override)
+        if chosen != "" return text.Copy(chosen)
+        if sysfiles.Exists(self.Bin + "/" + name) return self.Bin + "/" + name
+        const found = linux.FindProgram(name)
+        if found != "" return found
+        self.Bin + "/" + name
+    }
+
+    fn DesktopSession(self, settings sysfiles.Settings) String {
+        const chosen = settings.Get("SINGULARITY_DESKTOP_SESSION_BINARY")
+        if chosen != "" return text.Copy(chosen)
+        self.Bin + "/singularity-desktop-session"
+    }
+}
+
+fn selfPath() String {
+    const found = linux.ReadLink("/proc/self/exe") else {
+        return "/usr/bin/singularity-session"
+    }
+    found
+}
+
+// Reads the layout around an executable. `configured` is the libexec
+// directory the build recorded, or empty for <prefix>/libexec.
+fn LayoutAt(executable String, configured String) Layout {
+    const bin = sysfiles.Parent(executable)
+    const prefix = sysfiles.Parent(bin)
+    var libexec = text.Copy(configured)
+    if libexec == "" {
+        libexec = prefix + "/libexec"
+    }
+    Layout {
+        Bin = text.Copy(bin)
+        Prefix = text.Copy(prefix)
+        Lib = prefix + "/lib"
+        Share = prefix + "/share"
+        Libexec = libexec
+    }
+}
+
+fn configuredLibexec(prefix String) String {
+    const configured = sysfiles.ReadSettings(prefix + "/share/singularity/session.conf")
+    text.Copy(configured.Get("libexecdir"))
+}
+
+fn currentLayout() Layout {
+    const executable = selfPath()
+    const prefix = sysfiles.Parent(sysfiles.Parent(executable))
+    LayoutAt(executable, configuredLibexec(prefix))
+}
+
+
+fn hardwareGPUDriver(name String) bool {
+    const exact = texts.Fields("i915 xe amdgpu radeon nouveau panfrost panthor v3d lima etnaviv")
+    if exact.Contains(name) return true
+    const prefixes = texts.Fields("nova msm tegra nvidia")
+    var index = 0
+    while index < prefixes.Len() {
+        if text.StartsWith(name, prefixes.At(index)) return true
+        index += 1
+    }
+    false
+}
+
+fn virtualGPUDriver(name String) bool {
+    const virtual = texts.Fields("qxl vmwgfx bochs-drm cirrus vboxvideo simpledrm")
+    virtual.Contains(name) || text.StartsWith(name, "virtio")
+}
+
+fn cardDrivers(root String) texts.List {
+    var drivers = texts.NewList()
+    const drm = root + "/sys/class/drm"
+    const cards = sysfiles.ChildrenWith(drm, "card")
+    var index = 0
+    while index < cards.Len() {
+        const card = cards.At(index)
+        index += 1
+        if text.Contains(card, "-") continue
+        const target = linux.ReadLink(drm + "/" + card + "/device/driver") else {
+            continue
+        }
+        drivers.Append(sysfiles.Base(target))
+    }
+    drivers
+}

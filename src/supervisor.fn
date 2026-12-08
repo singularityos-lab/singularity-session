@@ -1,0 +1,404 @@
+package singularity.session
+
+import linux
+import sealedlog
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn runLogs(state String) String {
+    state + "/runs"
+}
+
+fn pruneRunLogs(directory String, keep i32) void {
+    const names = sysfiles.ChildrenWith(directory, "desktop-").Sorted()
+    var index = 0
+    while index < names.Len() - keep {
+        discard linux.RemovePath(directory + "/" + names.At(index))
+        index += 1
+    }
+}
+
+fn lastLines(path String, count i32) String {
+    const lines = texts.Split(readWhole(path), 10)
+    var start = lines.Len() - count - 1
+    if start < 0 {
+        start = 0
+    }
+    var kept = ""
+    var index = start
+    while index < lines.Len() {
+        kept = kept + lines.At(index)
+        index += 1
+        if index < lines.Len() {
+            kept = kept + "\n"
+        }
+    }
+    kept
+}
+
+fn mirrorCrash(status i32, lived i64, run String, log String) void {
+    if !sysfiles.Exists("/run/singularity") || !linux.Writable("/run/singularity") return
+    const content = "singularity-desktop exit=" + statusText(status) + " after " +
+        format.I64(lived) + "s (" + wallStamp() + ")\n--- last 80 lines of the run ---\n" +
+        lastLines(run, 80) + "--- last 40 lines of desktop.log ---\n" + lastLines(log, 40)
+    const path = "/run/singularity/last-crash.txt"
+    discard sysfiles.WriteAtomic(path, content, 420)
+    discard linux.ChangeMode(path, 420)
+}
+
+fn startProbe(bus String) i32 {
+    const prober = linux.Fork() else {
+        return -1
+    }
+    if prober == 0 {
+        linux.ExitNow(callShell(bus, "GetActive", ""))
+    }
+    prober
+}
+
+fn startShell(settings sysfiles.Settings, path String, run String) i32 {
+    var program = linux.NewProgram(path, "singularity-desktop\0")
+    program.Environment = environmentBlock(settings)
+    program.Input = -1
+    const sink = match linux.OpenToAppend(run) {
+        Ok(found): found
+        Err(error): -1
+    }
+    program.Output = sink
+    program.Error = sink
+    const started = match linux.Start(program) {
+        Ok(process): process
+        Err(error): -1
+    }
+    if sink >= 0 {
+        linux.CloseDescriptor(sink)
+    }
+    started
+}
+
+// Keeps the shell running and answers for it: restarts it when it ends,
+// falls back to software rendering and then to Safe Mode when it keeps
+// crashing, relays compositor shortcuts to it, and aborts it for a core
+// dump when it stops answering on the session bus.
+struct Supervisor {
+    Settings sysfiles.Settings
+    Shell String
+    Log String
+    State String
+    Bus String
+    Build String
+    Helpers String
+    Sealed sealedlog.Writer
+    shortcuts i32
+    shortcutPath String
+    shell i32
+    run String
+    sequence i32
+    started i64
+    restartAt i64
+    fast i32
+    windowStart i64
+    crashes i32
+    software bool
+    safe bool
+    probe i32
+    probeDeadline i64
+    nextProbe i64
+    misses i32
+    killAt i64
+
+    fn launch(&self, now i64) void {
+        self.sequence += 1
+        const directory = runLogs(self.State)
+        discard sysfiles.MakeDirectories(directory)
+        self.run = directory + "/desktop-" + compactStamp() + "-" + format.U32(linux.Process()) +
+            "-" + format.I32(self.sequence) + ".log"
+        self.shell = startShell(self.Settings, self.Shell, self.run)
+        appendLine(self.Log, "singularity-desktop run output: " + self.run)
+        pruneRunLogs(directory, 8)
+        self.started = now
+        self.probe = -1
+        self.nextProbe = now + 60000
+        self.misses = 0
+        self.killAt = 0
+        if self.shell < 0 {
+            appendLine(self.Log, "singularity-desktop could not start, retrying in 2s...")
+            self.restartAt = now + 2000
+            return
+        }
+        recordHelper(self.Helpers, self.shell, self.Shell)
+    }
+
+    fn deadline(self) i64 {
+        if self.shell < 0 return self.restartAt
+        var chosen i64 = -1
+        if self.probe < 0 && self.Bus != "" {
+            chosen = self.nextProbe
+        }
+        if self.probe > 0 {
+            chosen = self.probeDeadline
+        }
+        if self.killAt > 0 && (chosen < 0 || self.killAt < chosen) {
+            chosen = self.killAt
+        }
+        chosen
+    }
+
+    fn stop(&self) void {
+        if self.shell > 0 {
+            discard linux.Signal(self.shell, 15)
+        }
+        if self.probe > 0 {
+            discard linux.Signal(self.probe, 9)
+        }
+        closeShortcuts(self.shortcuts, self.shortcutPath)
+        self.shortcuts = -1
+    }
+
+    fn probeEnded(&self, ended linux.Ended) void {
+        self.probe = -1
+        self.nextProbe = milliseconds() + 30000
+        if ended.Signal != 0 || ended.Code == 1 {
+            self.misses += 1
+            return
+        }
+        self.misses = 0
+    }
+
+    fn softwareFallback(&self, now i64) void {
+        softwareRendering(&self.Settings)
+        self.software = true
+        self.fast = 0
+        appendLine(
+            self.Log,
+            "singularity-desktop crashed fast under native GL; falling back to software " +
+            "render (cairo/llvmpipe)."
+        )
+        self.restartAt = now
+    }
+
+    fn safeMode(&self, now i64, status i32, lived i64) void {
+        if !writeMarker(self.State, self.Build, "repeated-shell-failure", status, lived) {
+            appendLine(self.Log, "could not persist Safe Mode marker at " + markerPath(self.State))
+        }
+        const state = text.Copy(self.State)
+        enterSafeMode(&self.Settings, state, "Repeated shell failures")
+        self.safe = true
+        self.crashes = 0
+        appendLine(
+            self.Log,
+            "singularity-desktop crashed " + format.I32(3) + " times within 300s; " +
+            "restarting it in Safe Mode."
+        )
+        discard self.Sealed.Log("safe")
+        self.restartAt = now
+    }
+
+    fn countCrash(&self, now i64) void {
+        if self.crashes == 0 || now - self.windowStart > 300000 {
+            self.crashes = 1
+            self.windowStart = now
+            return
+        }
+        self.crashes += 1
+    }
+
+    fn shellEnded(&self, ended linux.Ended) i32 {
+        self.shell = -1
+        const now = milliseconds()
+        const status = exitStatus(ended)
+        const lived = (now - self.started) / 1000
+        self.Settings.Set("SINGULARITY_SHELL_RESTARTED", "1")
+        if self.probe > 0 {
+            discard linux.Signal(self.probe, 9)
+        }
+        if status == 79 {
+            appendLine(self.Log, "singularity-desktop reloading for a live update")
+            self.fast = 0
+            self.restartAt = now
+            return -1
+        }
+        if status == 0 {
+            appendLine(self.Log, "singularity-desktop exited 0, restarting in 1s...")
+            self.fast = 0
+            self.crashes = 0
+            self.restartAt = now + 1000
+            return -1
+        }
+        self.crashed(now, status, lived)
+    }
+
+    fn crashed(&self, now i64, status i32, lived i64) i32 {
+        discard self.Sealed.LogValue("crash", counted(status))
+        appendLine(self.run, "exited " + statusText(status) + " after " + format.I64(lived) + "s")
+        mirrorCrash(status, lived, self.run, self.Log)
+        self.fast = if lived < 3 { self.fast + 1 } else { 0 }
+        self.countCrash(now)
+        if lived < 3 && !self.software && self.fast >= 2 {
+            self.softwareFallback(now)
+            return -1
+        }
+        if self.fast >= 5 {
+            appendLine(
+                self.Log,
+                "singularity-desktop failed fast " + format.I32(self.fast) +
+                " times (compositor gone?), ending the session instead of looping."
+            )
+            discard self.Sealed.LogValue("fail", counted(self.fast))
+            return 1
+        }
+        if self.crashes >= 3 && !self.safe {
+            self.safeMode(now, status, lived)
+            return -1
+        }
+        appendLine(
+            self.Log,
+            "singularity-desktop exited " + statusText(status) + " after " + format.I64(lived) +
+            "s (crash " + format.I32(self.crashes) + "/3), restarting in 2s..."
+        )
+        self.restartAt = now + 2000
+        - 1
+    }
+
+    fn reap(&self) i32 {
+        while true {
+            const ended = linux.Reap() else {
+                return -1
+            }
+            if ended.Process <= 0 return -1
+            if ended.Process == self.probe {
+                self.probeEnded(ended)
+                continue
+            }
+            if ended.Process != self.shell continue
+            const outcome = self.shellEnded(ended)
+            if outcome >= 0 return outcome
+        }
+        - 1
+    }
+
+    fn watch(&self) void {
+        if self.shell <= 0 return
+        const now = milliseconds()
+        if self.killAt > 0 && now >= self.killAt {
+            discard linux.Signal(self.shell, 9)
+            self.killAt = 0
+            return
+        }
+        if self.probe > 0 && now >= self.probeDeadline {
+            discard linux.Signal(self.probe, 9)
+            return
+        }
+        if self.misses >= 3 && self.killAt == 0 {
+            appendLine(
+                self.Log,
+                "singularity-desktop stopped answering on D-Bus, aborting it for a core dump"
+            )
+            discard linux.Signal(self.shell, 6)
+            self.killAt = now + 10000
+            self.misses = 0
+            return
+        }
+        if self.probe >= 0 || self.killAt != 0 || self.Bus == "" || now < self.nextProbe return
+        self.probe = startProbe(self.Bus)
+        self.probeDeadline = now + 10000
+        if self.probe < 0 {
+            self.nextProbe = now + 30000
+        }
+    }
+
+    // Runs until the session ends: a termination signal, or a shell that
+    // keeps failing within seconds of starting.
+    fn Run(&self) i32 {
+        const signals = linux.WatchSignals("1 2 15 17") else {
+            return 1
+        }
+        const poller = linux.NewPoller() else {
+            return 1
+        }
+        discard poller.Watch(signals, 1)
+        self.shortcutPath = shortcutSocket()
+        self.shortcuts = listenForShortcuts(self.shortcutPath)
+        if self.shortcuts >= 0 {
+            discard poller.Watch(self.shortcuts, 2)
+        }
+        discard self.Sealed.Log("start")
+        while true {
+            if self.shell < 0 && milliseconds() >= self.restartAt {
+                self.launch(milliseconds())
+            }
+            const ready = poller.Wait(waitFor(self.deadline())) else {
+                self.stop()
+                return 1
+            }
+            if !ready.TimedOut && ready.Token == 2 {
+                match linux.Accept(self.shortcuts) {
+                    Ok(accepted): relayShortcut(accepted.Descriptor, self.Bus)
+                    Err(error): {}
+                }
+            }
+            if terminating(signals) {
+                self.stop()
+                return 143
+            }
+            const outcome = self.reap()
+            if outcome >= 0 {
+                closeShortcuts(self.shortcuts, self.shortcutPath)
+                return outcome
+            }
+            self.watch()
+        }
+        1
+    }
+}
+
+fn NewSupervisor(settings sysfiles.Settings, shell String, state String, build String) Supervisor {
+    Supervisor {
+        Settings = copiedSettings(settings)
+        Shell = text.Copy(shell)
+        Log = state + "/desktop.log"
+        State = text.Copy(state)
+        Bus = sessionBusPath(settings)
+        Build = text.Copy(build)
+        Helpers = ""
+        Sealed = sealedlog.Open("session")
+        shortcuts = -1
+        shortcutPath = ""
+        shell = -1
+        run = ""
+        sequence = 0
+        started = 0
+        restartAt = 0
+        fast = 0
+        windowStart = 0
+        crashes = 0
+        software = false
+        safe = settings.Get("SINGULARITY_SAFE_MODE") == "1"
+        probe = -1
+        probeDeadline = 0
+        nextProbe = 0
+        misses = 0
+        killAt = 0
+    }
+}
+
+fn terminating(signals i32) bool {
+    while true {
+        const arrived = linux.NextSignal(signals) else {
+            return false
+        }
+        if arrived.Number == 0 return false
+        if arrived.Number != 17 return true
+    }
+    false
+}
+
+fn waitFor(deadline i64) i64 {
+    if deadline < 0 return -1
+    const left = deadline - milliseconds()
+    if left < 0 return 0
+    left
+}
+

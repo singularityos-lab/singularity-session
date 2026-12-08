@@ -1,0 +1,50 @@
+package singularity.session
+
+import linux
+import std.io
+import std.text
+import sysfiles
+import texts
+
+fn usage() i32 {
+    discard io.WriteStderrText(
+        "usage: singularity-session COMMAND\n\n" +
+        "  compositor        start labwc with the desktop, recovering from failed starts\n" +
+        "  desktop           run the desktop inside a running compositor\n" +
+        "  attach SOCKET     run the desktop as a client of the compositor at SOCKET\n" +
+        "  shortcut ACTION   ask the desktop to run a compositor shortcut\n"
+    )
+    2
+}
+
+fn roleOf(invoked String) String {
+    if invoked == "singularity-labwc-session" return "compositor"
+    if invoked == "singularity-desktop-session" return "desktop"
+    if invoked == "singularity-shortcut" return "shortcut"
+    ""
+}
+
+fn dispatch(role String, args texts.List, first i32) i32 {
+    if role == "compositor" return runCompositor()
+    if role == "desktop" return runDesktop()
+    if role == "attach" {
+        if args.Len() <= first return usage()
+        return runAttached(args.At(first))
+    }
+    if role == "shortcut" {
+        if args.Len() <= first return usage()
+        return sendShortcut(args.At(first))
+    }
+    usage()
+}
+
+fn main(arguments [String]) i32 {
+    var args = texts.NewList()
+    for value in arguments {
+        args.Append(text.Copy(value))
+    }
+    const role = roleOf(sysfiles.Base(sysfiles.ProgramName()))
+    if role != "" return dispatch(role, args, 0)
+    if args.Len() == 0 return usage()
+    dispatch(args.At(0), args, 1)
+}

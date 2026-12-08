@@ -1,0 +1,101 @@
+package singularity.session
+
+import linux
+import std.format
+import std.text
+import sysfiles
+import texts
+
+// Identifies the binaries a session runs, so a Safe Mode marker written for
+// one build does not trap the next one.
+fn buildIdentity(settings sysfiles.Settings, binaries texts.List) String {
+    const given = settings.Get("SINGULARITY_SESSION_BUILD_ID")
+    if given != "" return text.Copy(given)
+    var joined = ""
+    var index = 0
+    while index < binaries.Len() {
+        joined = joined + identity(binaries.At(index)) + "\n"
+        index += 1
+    }
+    fingerprint(joined)
+}
+
+fn markerPath(state String) String {
+    state + "/safe-mode"
+}
+
+fn requestPath(state String) String {
+    state + "/safe-mode-request"
+}
+
+fn buildIn(path String) String {
+    const recorded = sysfiles.ReadPlainSettings(path)
+    text.Copy(recorded.Get("build_id"))
+}
+
+fn matchesBuild(path String, build String) bool {
+    if !sysfiles.Exists(path) return false
+    const recorded = buildIn(path)
+    recorded != "" && recorded == build
+}
+
+fn writeRecord(path String, content String) bool {
+    match sysfiles.WriteAtomic(path, content, 384) {
+        Ok: {
+            discard linux.ChangeMode(path, 384)
+            true
+        }
+        Err(reason): false
+    }
+}
+
+fn writeMarker(state String, build String, reason String, status i32, lived i64) bool {
+    const content = "version=1\nbuild_id=" + build + "\nreason=" + reason + "\nexit_status=" +
+        format.I32(status) + "\nelapsed_seconds=" + format.I64(lived) + "\ntimestamp=" +
+        wallStamp() + "\n"
+    writeRecord(markerPath(state), content)
+}
+
+fn softwareRendering(&settings sysfiles.Settings) void {
+    settings.Set("GSK_RENDERER", "cairo")
+    settings.Set("WLR_RENDERER", "pixman")
+    settings.Set("LIBGL_ALWAYS_SOFTWARE", "1")
+    settings.Set("GALLIUM_DRIVER", "llvmpipe")
+}
+
+// Prepares the environment of a Safe Mode session: optional shell features
+// stay off, and the rendering stack stays native unless asked otherwise,
+// since by then software rendering has already been tried.
+fn enterSafeMode(&settings sysfiles.Settings, state String, reason String) void {
+    if settings.Get("SINGULARITY_SAFE_MODE_SOFTWARE") == "1" {
+        softwareRendering(&settings)
+    }
+    if settings.Get("SINGULARITY_SAFE_MODE_SOFTWARE") != "1" {
+        settings.Unset("GSK_RENDERER")
+        settings.Unset("WLR_RENDERER")
+        settings.Unset("LIBGL_ALWAYS_SOFTWARE")
+        settings.Unset("GALLIUM_DRIVER")
+    }
+    settings.Set("SINGULARITY_SAFE_MODE", "1")
+    settings.Set("SINGULARITY_SAFE_MODE_MARKER", markerPath(state))
+    settings.Set("SINGULARITY_SAFE_MODE_REASON", reason)
+}
+
+fn leaveSafeMode(&settings sysfiles.Settings) void {
+    settings.Unset("SINGULARITY_SAFE_MODE")
+    settings.Unset("SINGULARITY_SAFE_MODE_MARKER")
+    settings.Unset("SINGULARITY_SAFE_MODE_REASON")
+}
+
+// Decides at start whether a session begins in Safe Mode: asked for
+// explicitly, or left by a marker of this same build. A marker of another
+// build is dropped so a fixed update is tried normally.
+fn startsInSafeMode(settings sysfiles.Settings, state String, build String) bool {
+    if settings.Get("SINGULARITY_SAFE_MODE") == "1" return true
+    const marker = markerPath(state)
+    if settings.Get("SINGULARITY_FORCE_NORMAL") != "1" && matchesBuild(marker, build) return true
+    if sysfiles.Exists(marker) {
+        discard linux.RemovePath(marker)
+    }
+    false
+}

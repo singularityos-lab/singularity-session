@@ -1,0 +1,382 @@
+package singularity.session
+
+import linux
+import std.bytes
+import std.io
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn sessionBusPath(settings sysfiles.Settings) String {
+    const address = settings.Get("DBUS_SESSION_BUS_ADDRESS")
+    if !text.StartsWith(address, "unix:path=") return ""
+    const rest = texts.Slice(address, 10, text.ByteLen(address))
+    text.Copy(texts.Cut(rest, ",").Before)
+}
+
+fn helpersDirectory(runtime String) String {
+    runtime + "/singularity-session-helpers"
+}
+
+fn recordHelper(file String, process i32, executable String) void {
+    if file == "" || process <= 0 return
+    discard sysfiles.MakeDirectories(sysfiles.Parent(file))
+    var resolved = text.Copy(executable)
+    match linux.EvalSymlinks(executable) {
+        Ok(found): {
+            resolved = found
+        }
+        Err(reason): {}
+    }
+    const opened = linux.OpenToAppend(file) else {
+        return
+    }
+    discard linux.WriteAll(opened, bytes.FromText(format.I32(process) + " " + resolved + "\n"))
+    linux.CloseDescriptor(opened)
+}
+
+fn ownedBy(process i32, user u32) bool {
+    const lines = texts.Split(readWhole("/proc/" + format.I32(process) + "/status"), 10)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() < 2 || fields.At(0) != "Uid:" continue
+        return fields.At(1) == format.U32(user)
+    }
+    false
+}
+
+// Stops the helpers a launcher recorded, each only while it still runs the
+// executable recorded for it, so other sessions of the user are left alone.
+fn stopHelpersOf(directory String, launcher i32) void {
+    const file = directory + "/" + format.I32(launcher)
+    const lines = texts.Split(readWhole(file), 10)
+    const self = myPid()
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() < 2 continue
+        const process = parsePid(fields.At(0))
+        if process <= 1 || process == self || !ownedBy(process, linux.UserId()) continue
+        const running = linux.ReadLink("/proc/" + format.I32(process) + "/exe") else {
+            continue
+        }
+        if texts.Replace(running, " (deleted)", "") != fields.At(1) continue
+        discard linux.Signal(process, 15)
+    }
+    discard linux.RemovePath(file)
+}
+
+fn desktopEnvironment(&settings sysfiles.Settings, layout Layout) void {
+    const home = text.Copy(settings.Get("HOME"))
+    prepend(&settings, "LD_LIBRARY_PATH", layout.Lib)
+    prepend(&settings, "PATH", layout.Bin)
+    if home != "" && sysfiles.Exists(home + "/.local/bin") {
+        prepend(&settings, "PATH", home + "/.local/bin")
+    }
+    settings.Set("GDK_BACKEND", "wayland")
+    rendererEnvironment(&settings)
+    settings.Set("GTK_USE_PORTAL", "1")
+    settings.Set("QT_QPA_PLATFORMTHEME", "xdgdesktopportal")
+    settings.Set("XDG_CURRENT_DESKTOP", "Singularity")
+    if settings.Get("XDG_DATA_DIRS") == "" {
+        settings.Set("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+    }
+    prepend(&settings, "XDG_DATA_DIRS", layout.Share)
+    prepend(&settings, "XDG_DATA_DIRS", "/var/lib/flatpak/exports/share")
+    if home != "" {
+        prepend(&settings, "XDG_DATA_DIRS", home + "/.local/share/flatpak/exports/share")
+    }
+    if settings.Get("XDG_CONFIG_DIRS") == "" {
+        settings.Set("XDG_CONFIG_DIRS", "/etc/xdg")
+    }
+    prepend(&settings, "XDG_CONFIG_DIRS", layout.Prefix + "/etc/xdg")
+    if sysfiles.Exists("/run/sxi") {
+        appendPath(&settings, "XDG_DATA_DIRS", "/run/sxi/share")
+        appendPath(&settings, "XDG_CONFIG_DIRS", "/run/sxi/config")
+    }
+    settings.Set("GSETTINGS_SCHEMA_DIR", layout.Share + "/glib-2.0/schemas")
+    prepend(&settings, "GI_TYPELIB_PATH", layout.Lib + "/girepository-1.0")
+    qtPlatform(&settings)
+}
+
+fn gsetting(settings sysfiles.Settings, key String) String {
+    var words = texts.Fields("gsettings get dev.sinty.desktop")
+    words.Append(text.Copy(key))
+    const raw = texts.TrimSpace(toolOutput(settings, words))
+    text.Copy(texts.Replace(texts.Replace(raw, "'", ""), "\"", ""))
+}
+
+fn rendererEnvironment(&settings sysfiles.Settings) void {
+    if settings.Get("GSK_RENDERER") == "" {
+        const mode = gsetting(settings, "rendering-mode")
+        if mode == "software" {
+            settings.Set("GSK_RENDERER", "cairo")
+        }
+        if mode != "software" {
+            settings.Set("GSK_RENDERER", "gl")
+        }
+    }
+    const renderNode = sysfiles.ChildrenWith("/dev/dri", "renderD").Len() > 0
+    if settings.Get("LIBGL_ALWAYS_SOFTWARE") == "1" || !renderNode {
+        settings.Unset("MESA_LOADER_DRIVER_OVERRIDE")
+        settings.Set("LIBGL_ALWAYS_SOFTWARE", "1")
+        settings.Set("GALLIUM_DRIVER", "llvmpipe")
+        settings.Set("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+    }
+}
+
+fn qtPlatform(&settings sysfiles.Settings) void {
+    if gsetting(settings, "global-menu-enabled") == "true" {
+        settings.Set("QT_QPA_PLATFORM", "xcb")
+        return
+    }
+    if settings.Get("QT_QPA_PLATFORM") == "" {
+        settings.Set("QT_QPA_PLATFORM", "wayland")
+    }
+}
+
+fn announceEnvironment(settings sysfiles.Settings, managed bool) void {
+    var words = texts.Fields("dbus-update-activation-environment")
+    if managed {
+        words.Append("--systemd")
+    }
+    const names = texts.Fields(
+        "DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR " +
+        "DBUS_SESSION_BUS_ADDRESS GDK_BACKEND GSK_RENDERER LIBGL_ALWAYS_SOFTWARE " +
+        "GALLIUM_DRIVER WEBKIT_DISABLE_DMABUF_RENDERER GTK_USE_PORTAL QT_QPA_PLATFORM " +
+        "QT_QPA_PLATFORMTHEME GSETTINGS_SCHEMA_DIR XDG_DATA_DIRS XDG_CONFIG_DIRS " +
+        "GI_TYPELIB_PATH PATH LD_LIBRARY_PATH"
+    )
+    var index = 0
+    while index < names.Len() {
+        words.Append(names.At(index))
+        index += 1
+    }
+    discard runQuietly(settings, words, 3000)
+}
+
+fn startAside(settings sysfiles.Settings, path String, log String) i32 {
+    if path == "" || !sysfiles.Exists(path) return -1
+    var program = linux.NewProgram(path, sysfiles.Base(path) + "\0")
+    program.Environment = environmentBlock(settings)
+    program.Input = -1
+    program.Output = -1
+    program.Error = -1
+    var sink = -1
+    if log != "" {
+        match linux.OpenToAppend(log) {
+            Ok(found): {
+                sink = found
+                program.Output = found
+                program.Error = found
+            }
+            Err(error): {}
+        }
+    }
+    const started = match linux.Start(program) {
+        Ok(process): process
+        Err(error): -1
+    }
+    if sink >= 0 {
+        linux.CloseDescriptor(sink)
+    }
+    started
+}
+
+fn runningOwn(name String) bool {
+    const user = linux.UserId()
+    const entries = sysfiles.Children("/proc")
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        const process = parsePid(entry)
+        if process <= 0 continue
+        const argv = texts.Split(sysfiles.FirstLine("/proc/" + entry + "/cmdline"), 0)
+        if argv.Len() == 0 || sysfiles.Base(argv.At(0)) != name continue
+        if ownedBy(process, user) return true
+    }
+    false
+}
+
+fn startAudio(settings sysfiles.Settings, helpers String) void {
+    const names = texts.Fields("pipewire wireplumber pipewire-pulse")
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const path = linux.FindProgram(name)
+        if path == "" || runningOwn(name) continue
+        recordHelper(helpers, startAside(settings, path, ""), path)
+        if name == "pipewire" {
+            linux.Pause(500)
+        }
+    }
+}
+
+fn replacePrevious(pidFile String, helpers String) void {
+    const previous = parsePid(sysfiles.FirstLine(pidFile))
+    if previous > 0 && previous != myPid() {
+        stopHelpersOf(helpers, previous)
+        if linux.Alive(previous) {
+            discard linux.Signal(previous, 15)
+            linux.Pause(500)
+            discard linux.Signal(previous, 9)
+        }
+    }
+    discard sysfiles.WriteAtomic(pidFile, format.I32(myPid()) + "\n", 420)
+}
+
+fn userUnits(settings sysfiles.Settings, verb String, unit String) void {
+    var words = texts.Fields("systemctl --user --no-block")
+    words.Append(text.Copy(verb))
+    words.Append(text.Copy(unit))
+    discard runQuietly(settings, words, 3000)
+}
+
+fn linkPrivateBus(settings sysfiles.Settings, runtime String) void {
+    const bus = sessionBusPath(settings)
+    if bus == "" || runtime == "" return
+    discard linux.RemovePath(runtime + "/bus")
+    discard linux.SymbolicLink(bus, runtime + "/bus")
+}
+
+fn runDesktop() i32 {
+    const layout = currentLayout()
+    var settings = processEnvironment()
+    desktopEnvironment(&settings, layout)
+    const runtime = runtimeOf(settings)
+    const attached = settings.Get("SINGULARITY_SESSION_ATTACHED") == "1"
+    if attached {
+        linkPrivateBus(settings, runtime)
+    }
+    const state = stateDirectory(settings)
+    discard sysfiles.MakeDirectories(state)
+    discard runQuietly(settings, texts.Fields("xdg-user-dirs-update"), 10000)
+    discard linux.RemovePath(runtime + "/singularity-shell-ready")
+    if sysfiles.Exists("/run/singularity/shell-ready") {
+        discard linux.RemovePath("/run/singularity/shell-ready")
+    }
+    const helpers = helpersDirectory(runtime)
+    const registry = helpers + "/" + format.I32(myPid())
+    if !attached {
+        const splash = layout.Bin + "/singularity-splash"
+        recordHelper(registry, startAside(settings, splash, state + "/splash.log"), splash)
+    }
+    const managed = systemdUser(runtime)
+    announceEnvironment(settings, managed)
+    rotate(state + "/desktop.log")
+    const pidFile = runtime + "/singularity-desktop-session.pid"
+    replacePrevious(pidFile, helpers)
+    const markers = runtime + "/singularity-session.d"
+    discard sysfiles.MakeDirectories(markers)
+    const marker = markers + "/" + format.I32(myPid())
+    discard sysfiles.WriteAtomic(marker, "", 420)
+    linux.Pause(300)
+    const polkit = layout.Helper("singularity-polkit-agent")
+    recordHelper(registry, startAside(settings, polkit, state + "/polkit.log"), polkit)
+    const broker = layout.Bin + "/ush-broker"
+    recordHelper(registry, startAside(settings, broker, state + "/ush-broker.log"), broker)
+    if !managed {
+        startAudio(settings, registry)
+    }
+    userUnits(settings, "start", "singularity-session.target")
+    userUnits(settings, "restart", "xdg-desktop-portal")
+    const shell = layout.Program(settings, "singularity-desktop", "SINGULARITY_DESKTOP_BINARY")
+    var binaries = texts.NewList()
+    binaries.Append(selfPath())
+    binaries.Append(text.Copy(shell))
+    const build = buildIdentity(settings, binaries)
+    if startsInSafeMode(settings, state, build) {
+        enterSafeMode(&settings, state, "Repeated startup failures")
+    }
+    var supervisor = NewSupervisor(settings, shell, state, build)
+    supervisor.Helpers = registry
+    const status = supervisor.Run()
+    discard linux.RemovePath(pidFile)
+    discard linux.RemovePath(marker)
+    stopHelpersOf(helpers, myPid())
+    if sysfiles.Children(markers).Len() == 0 {
+        userUnits(settings, "stop", "singularity-session.target")
+    }
+    status
+}
+
+fn othersInGroup(group i32) bool {
+    const self = myPid()
+    const entries = sysfiles.Children("/proc")
+    var index = 0
+    while index < entries.Len() {
+        const process = parsePid(entries.At(index))
+        index += 1
+        if process <= 0 || process == self continue
+        if groupOf(entries.At(index - 1)) == format.I32(group) return true
+    }
+    false
+}
+
+fn groupOf(process String) String {
+    const stat = sysfiles.FirstLine("/proc/" + process + "/stat")
+    const size = text.ByteLen(stat)
+    var close = size
+    var at u64 = 0
+    while at < size {
+        if texts.ByteAt(stat, at) == 41 {
+            close = at
+        }
+        at += 1
+    }
+    if close >= size return ""
+    const fields = texts.Fields(texts.Slice(stat, close + 1, size))
+    if fields.Len() < 3 return ""
+    text.Copy(fields.At(2))
+}
+
+// Runs the desktop as a client of a compositor that already runs, under a
+// private session bus, and waits for everything the session started.
+fn runAttached(socket String) i32 {
+    var settings = processEnvironment()
+    var waited = 0
+    while waited < 100 && !sysfiles.Exists(socket) {
+        linux.Pause(100)
+        waited += 1
+    }
+    if !sysfiles.Exists(socket) {
+        discard io.WriteStderrText(
+            "singularity-session: compositor socket " + socket + " never appeared\n"
+        )
+        return 1
+    }
+    settings.Set("WAYLAND_DISPLAY", socket)
+    settings.Set("SINGULARITY_SESSION_ATTACHED", "1")
+    discard linux.JoinProcessGroup(0, 0)
+    const wrapper = linux.FindProgram("dbus-run-session")
+    var words = texts.NewList()
+    if wrapper != "" {
+        words.Append(text.Copy(wrapper))
+        words.Append("--")
+    }
+    words.Append(currentLayout().DesktopSession(settings))
+    var program = linux.NewProgram(words.At(0), vector(words))
+    program.Environment = environmentBlock(settings)
+    program.Output = 1
+    program.Error = 2
+    const status = match superviseChild(program) {
+        Ok(value): value
+        Err(reason): {
+            discard io.WriteStderrText("singularity-session: " + reason + "\n")
+            1
+        }
+    }
+    const group = myPid()
+    var drained = 0
+    while drained < 40 && othersInGroup(group) {
+        linux.Pause(100)
+        drained += 1
+    }
+    status
+}

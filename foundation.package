@@ -1,0 +1,11 @@
+format foundation.package/v1
+name singularity.session
+version 1.0.0
+sdk ^1.1.0
+source src
+test_source tests
+dependency dbus ^0.1.4 registry foundation
+dependency linux ^0.2.16 registry foundation
+dependency sealedlog ^0.1.1 registry foundation
+dependency sysfiles ^0.1.4 registry foundation
+dependency texts ^0.1.7 registry foundation

@@ -1,0 +1,238 @@
+package singularity.session
+
+import linux
+import std.bytes
+import std.format
+import std.safemap
+import std.text
+import std.time
+import sysfiles
+import texts
+
+fn readWhole(path String) String {
+    const opened = linux.OpenToRead(path) else {
+        return ""
+    }
+    var whole = ""
+    var reading = true
+    while reading {
+        const data = linux.ReadSome(opened, 65536) else {
+            reading = false
+            continue
+        }
+        const size = data.Len() else {
+            reading = false
+            continue
+        }
+        if size == 0 {
+            reading = false
+            continue
+        }
+        whole = whole + texts.Lossy(data)
+    }
+    linux.CloseDescriptor(opened)
+    whole
+}
+
+fn milliseconds() i64 {
+    const now = i64.From(linux.MonotonicMicroseconds() / 1000) else {
+        return 0
+    }
+    now
+}
+
+fn wallStamp() String {
+    const stamp = time.Now().FormatUtc() else {
+        return "-"
+    }
+    stamp
+}
+
+fn compactStamp() String {
+    const stamp = wallStamp()
+    var compact = ""
+    const size = text.ByteLen(stamp)
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(stamp, at)
+        at += 1
+        if code == 45 || code == 58 continue
+        if code == 46 break
+        compact = compact + texts.FromCode(code)
+    }
+    if text.EndsWith(compact, "Z") return compact
+    compact + "Z"
+}
+
+fn appendLine(path String, line String) void {
+    const opened = linux.OpenToAppend(path) else {
+        return
+    }
+    discard linux.WriteAll(opened, bytes.FromText("[" + wallStamp() + "] " + line + "\n"))
+    linux.CloseDescriptor(opened)
+}
+
+fn parsePid(value String) i32 {
+    const parsed = texts.ParseUnsigned(texts.TrimSpace(value), 10, 31) else {
+        return -1
+    }
+    const process = i32.From(parsed) else {
+        return -1
+    }
+    process
+}
+
+fn counted(value i32) u64 {
+    const converted = u64.From(value) else {
+        return 0
+    }
+    converted
+}
+
+fn exitStatus(ended linux.Ended) i32 {
+    if ended.Signal != 0 return 128 + ended.Signal
+    ended.Code
+}
+
+fn statusText(status i32) String {
+    if status <= 128 return format.I32(status)
+    format.I32(status) + " (signal " + format.I32(status - 128) + ")"
+}
+
+fn processEnvironment() sysfiles.Settings {
+    var settings = sysfiles.NoSettings()
+    const entries = texts.Split(linux.Environment(), 0)
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        const parts = texts.Cut(entry, "=")
+        if !parts.Found continue
+        settings.Set(parts.Before, parts.After)
+    }
+    settings
+}
+
+fn environmentBlock(settings sysfiles.Settings) String {
+    var block = ""
+    var index = 0
+    while index < settings.Len() {
+        const name = settings.NameAt(index)
+        index += 1
+        block = block + name + "=" + settings.Get(name) + "\0"
+    }
+    block
+}
+
+fn copiedSettings(settings sysfiles.Settings) sysfiles.Settings {
+    var copy = sysfiles.NoSettings()
+    var index = 0
+    while index < settings.Len() {
+        const name = settings.NameAt(index)
+        index += 1
+        copy.Set(name, settings.Get(name))
+    }
+    copy
+}
+
+fn prepend(&settings sysfiles.Settings, name String, entry String) void {
+    const current = settings.Get(name)
+    if current == "" {
+        settings.Set(name, entry)
+        return
+    }
+    const parts = texts.Split(current, 58)
+    if parts.Contains(entry) return
+    settings.Set(name, entry + ":" + current)
+}
+
+fn appendPath(&settings sysfiles.Settings, name String, entry String) void {
+    const current = settings.Get(name)
+    if current == "" {
+        settings.Set(name, entry)
+        return
+    }
+    const parts = texts.Split(current, 58)
+    if parts.Contains(entry) return
+    settings.Set(name, current + ":" + entry)
+}
+
+fn vector(words texts.List) String {
+    var joined = ""
+    var index = 0
+    while index < words.Len() {
+        joined = joined + words.At(index) + "\0"
+        index += 1
+    }
+    joined
+}
+
+fn runQuietly(settings sysfiles.Settings, words texts.List, limit u64) bool {
+    const path = linux.FindProgram(words.At(0))
+    if path == "" return false
+    var tool = linux.NewTool(path, vector(words))
+    tool.Environment = environmentBlock(settings)
+    tool.Timeout = limit
+    tool.Limit = 4096
+    const ended = linux.RunTool(tool) else {
+        return false
+    }
+    ended.ExitCode == 0 && !ended.TimedOut
+}
+
+fn toolOutput(settings sysfiles.Settings, words texts.List) String {
+    const path = linux.FindProgram(words.At(0))
+    if path == "" return ""
+    var tool = linux.NewTool(path, vector(words))
+    tool.Environment = environmentBlock(settings)
+    tool.Timeout = 3000
+    tool.Limit = 4096
+    const ended = linux.RunTool(tool) else {
+        return ""
+    }
+    if ended.ExitCode != 0 || ended.TimedOut return ""
+    text.Copy(ended.Output)
+}
+
+fn runtimeOf(settings sysfiles.Settings) String {
+    const runtime = settings.Get("XDG_RUNTIME_DIR")
+    if runtime != "" return text.Copy(runtime)
+    "/run/user/" + format.U32(linux.UserId())
+}
+
+fn stateDirectory(settings sysfiles.Settings) String {
+    const state = settings.Get("XDG_STATE_HOME")
+    if state != "" return state + "/singularity"
+    settings.Get("HOME") + "/.local/state/singularity"
+}
+
+fn systemdUser(runtime String) bool {
+    sysfiles.Exists(runtime + "/systemd/private")
+}
+
+fn rotate(path String) void {
+    if sysfiles.Exists(path) {
+        discard linux.Rename(path, path + ".1")
+    }
+}
+
+fn identity(path String) String {
+    const facts = linux.Status(path) else {
+        return "missing:" + path
+    }
+    const modified = linux.ModifiedTime(path) else {
+        return path + ":" + format.U64(facts.Size)
+    }
+    path + ":" + format.U64(facts.Size) + ":" + format.I64(modified)
+}
+
+fn fingerprint(value String) String {
+    texts.FormatUnsigned(safemap.StringHasher(value), 16)
+}
+
+fn myPid() i32 {
+    const process = i32.From(linux.Process()) else {
+        return 0
+    }
+    process
+}

@@ -1,6 +1,9 @@
 [terminal]
 vt = 1
 
+[general]
+service = "singularity-greeter"
+
 [default_session]
 command = "@BINDIR@/singularity-session greeter"
 user = "singularity-greeter"

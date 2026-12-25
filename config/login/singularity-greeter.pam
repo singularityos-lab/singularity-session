@@ -1,0 +1,7 @@
+# The login of the system, which also opens the keyring of the user.
+auth      substack  greetd
+auth      optional  pam_singularity_keyring.so
+account   include   greetd
+password  include   greetd
+session   include   greetd
+session   optional  pam_singularity_keyring.so

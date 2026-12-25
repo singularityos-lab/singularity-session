@@ -81,6 +81,9 @@ if get_option('login-screen')
     configuration: login_conf,
     install_dir: get_option('prefix') / 'lib' / 'systemd' / 'system',
   )
+  install_data('config/login/singularity-greeter.pam',
+    rename: 'singularity-greeter',
+    install_dir: get_option('sysconfdir') / 'pam.d')
   install_data('config/login/sysusers.conf',
     rename: 'singularity-greeter.conf',
     install_dir: get_option('prefix') / 'lib' / 'sysusers.d')

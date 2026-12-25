@@ -341,7 +341,7 @@ fn groupOf(process String) String {
 fn runAttached(socket String) i32 {
     var settings = processEnvironment()
     var waited = 0
-    while waited < 100 && !sysfiles.Exists(socket) {
+    while waited < 600 && !sysfiles.Exists(socket) {
         linux.Pause(100)
         waited += 1
     }

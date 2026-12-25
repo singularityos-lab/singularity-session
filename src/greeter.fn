@@ -25,6 +25,9 @@ fn greeterEnvironment(&settings sysfiles.Settings, layout Layout) void {
     }
     prepend(&settings, "XDG_DATA_DIRS", layout.Share)
     settings.Set("GSETTINGS_SCHEMA_DIR", layout.Share + "/glib-2.0/schemas")
+    if settings.Get("LABWC_ACCESS_RC") == "" && settings.Get("HOME") != "" {
+        settings.Set("LABWC_ACCESS_RC", settings.Get("HOME") + "/access.xml")
+    }
 }
 
 // Runs the login screen for greetd. The compositor ends with the greeter, so

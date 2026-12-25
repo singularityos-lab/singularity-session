@@ -26,6 +26,7 @@ fn compositorEnvironment(&settings sysfiles.Settings, layout Layout) void {
     libraryPath(&settings, layout)
     settings.Set("SINGULARITY_BLUR_ENABLED", "1")
     settings.Set("GTK_USE_PORTAL", "1")
+    settings.Set("XDG_CURRENT_DESKTOP", "Singularity")
     privateRuntime(&settings)
     const drivers = cardDrivers("")
     var index = 0

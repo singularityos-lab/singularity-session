@@ -1,2 +1,4 @@
 option('binary', type: 'boolean', value: true,
   description: 'Build singularity-session with the Foundation toolchain; turn off when the packaging builds it')
+option('login-screen', type: 'boolean', value: false,
+  description: 'Install the service that runs singularity-greeter with greetd')

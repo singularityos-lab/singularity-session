@@ -1,0 +1,53 @@
+package singularity.session
+
+import linux
+import std.io
+import std.text
+import sysfiles
+import texts
+
+fn greeterWords(labwc String, greeter String, configuration String) texts.List {
+    var words = texts.NewList()
+    words.Append(text.Copy(labwc))
+    if configuration != "" {
+        words.Append("-C")
+        words.Append(text.Copy(configuration))
+    }
+    words.Append("-S")
+    words.Append(text.Copy(greeter))
+    words
+}
+
+fn greeterEnvironment(&settings sysfiles.Settings, layout Layout) void {
+    compositorEnvironment(&settings, layout)
+    if settings.Get("XDG_DATA_DIRS") == "" {
+        settings.Set("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+    }
+    prepend(&settings, "XDG_DATA_DIRS", layout.Share)
+    settings.Set("GSETTINGS_SCHEMA_DIR", layout.Share + "/glib-2.0/schemas")
+}
+
+// Runs the login screen for greetd. The compositor ends with the greeter, so
+// greetd can start the session of the user that logged in.
+fn runGreeter() i32 {
+    const layout = currentLayout()
+    var settings = processEnvironment()
+    greeterEnvironment(&settings, layout)
+    const labwc = layout.Program(settings, "labwc", "SINGULARITY_LABWC_BINARY")
+    const greeter = layout.Program(settings, "singularity-greeter", "SINGULARITY_GREETER_BINARY")
+    const chosen = "/var/lib/singularity/login-screen/labwc"
+    var configuration = ""
+    if sysfiles.Exists(chosen) {
+        configuration = chosen
+    }
+    const words = greeterWords(labwc, greeter, configuration)
+    var program = linux.NewProgram(words.At(0), vector(words))
+    program.Environment = environmentBlock(settings)
+    match superviseChild(program) {
+        Ok(status): status
+        Err(reason): {
+            discard io.WriteStderrText("singularity-session: " + reason + "\n")
+            1
+        }
+    }
+}

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Singularity
+Comment=Singularity Desktop
+Exec=singularity-session compositor
+TryExec=singularity-desktop
+Type=Application
+DesktopNames=Singularity

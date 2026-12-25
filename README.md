@@ -22,6 +22,10 @@ The session program and compositor configuration for the Singularity Desktop.
 compositor that is already running, for systems where the compositor is a
 system service.
 
+`singularity-session greeter` runs the login screen for greetd. Build with
+`-Dlogin-screen=true` to install `singularity-greeter.service`, which starts
+greetd with that command and can take the place of the display manager.
+
 ### Keeping the shell running
 
 | The shell | The session |

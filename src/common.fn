@@ -157,6 +157,12 @@ fn appendPath(&settings sysfiles.Settings, name String, entry String) void {
     settings.Set(name, current + ":" + entry)
 }
 
+// The loader already searches the libraries of a desktop installed in /usr.
+fn libraryPath(&settings sysfiles.Settings, layout Layout) void {
+    if layout.Prefix == "/usr" return
+    prepend(&settings, "LD_LIBRARY_PATH", layout.Lib)
+}
+
 fn vector(words texts.List) String {
     var joined = ""
     var index = 0

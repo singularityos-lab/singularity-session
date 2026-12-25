@@ -220,3 +220,18 @@ test "virtual GPUs are told apart from hardware ones" {
     expect(hardwareGPUDriver("msm_dpu") && hardwareGPUDriver("amdgpu"))
     expect(!hardwareGPUDriver("virtio_gpu"))
 }
+
+test "the compositor of the login screen ends with the greeter" {
+    const plain = greeterWords("/usr/bin/labwc", "/usr/bin/singularity-greeter", "")
+    expect(vector(plain) == "/usr/bin/labwc\0-S\0/usr/bin/singularity-greeter\0")
+    const chosen = greeterWords("/usr/bin/labwc", "/usr/bin/singularity-greeter", "/etc/login")
+    expect(chosen.At(1) == "-C" && chosen.At(2) == "/etc/login")
+}
+
+test "a desktop in /usr leaves the library path alone" {
+    var settings = sysfiles.NoSettings()
+    libraryPath(&settings, LayoutAt("/usr/bin/singularity-session", ""))
+    expect(settings.Get("LD_LIBRARY_PATH") == "")
+    libraryPath(&settings, LayoutAt("/opt/local/bin/singularity-session", ""))
+    expect(settings.Get("LD_LIBRARY_PATH") == "/opt/local/lib")
+}

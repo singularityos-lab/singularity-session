@@ -23,7 +23,7 @@ fn privateRuntime(&settings sysfiles.Settings) void {
 
 fn compositorEnvironment(&settings sysfiles.Settings, layout Layout) void {
     prepend(&settings, "PATH", layout.Bin)
-    prepend(&settings, "LD_LIBRARY_PATH", layout.Lib)
+    libraryPath(&settings, layout)
     settings.Set("SINGULARITY_BLUR_ENABLED", "1")
     settings.Set("GTK_USE_PORTAL", "1")
     privateRuntime(&settings)

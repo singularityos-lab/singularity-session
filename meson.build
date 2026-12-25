@@ -59,3 +59,32 @@ install_data(
   'config/systemd-user/singularity-session.target',
   install_dir: systemd_user_unit_dir,
 )
+
+install_data(
+  'data/singularity.desktop',
+  install_dir: get_option('datadir') / 'wayland-sessions',
+)
+
+if get_option('login-screen')
+  login_conf = configuration_data()
+  login_conf.set('BINDIR', get_option('prefix') / get_option('bindir'))
+  login_conf.set('DATADIR', get_option('prefix') / get_option('datadir'))
+  configure_file(
+    input: 'config/login/greetd.toml.in',
+    output: 'greetd.toml',
+    configuration: login_conf,
+    install_dir: get_option('datadir') / 'singularity',
+  )
+  configure_file(
+    input: 'config/login/singularity-greeter.service.in',
+    output: 'singularity-greeter.service',
+    configuration: login_conf,
+    install_dir: get_option('prefix') / 'lib' / 'systemd' / 'system',
+  )
+  install_data('config/login/sysusers.conf',
+    rename: 'singularity-greeter.conf',
+    install_dir: get_option('prefix') / 'lib' / 'sysusers.d')
+  install_data('config/login/tmpfiles.conf',
+    rename: 'singularity-greeter.conf',
+    install_dir: get_option('prefix') / 'lib' / 'tmpfiles.d')
+endif

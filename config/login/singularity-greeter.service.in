@@ -1,0 +1,19 @@
+[Unit]
+Description=Singularity login screen
+Documentation=https://github.com/singularityos-lab/singularity-session
+After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
+Conflicts=getty@tty1.service
+
+[Service]
+ExecStart=greetd --config @DATADIR@/singularity/greetd.toml
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+TimeoutStopSec=30s
+KeyringMode=shared
+Restart=always
+RestartSec=1
+StartLimitBurst=5
+StartLimitInterval=30
+
+[Install]
+Alias=display-manager.service

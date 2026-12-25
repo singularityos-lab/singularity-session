@@ -11,6 +11,7 @@ fn usage() i32 {
         "usage: singularity-session COMMAND\n\n" +
         "  compositor        start labwc with the desktop, recovering from failed starts\n" +
         "  desktop           run the desktop inside a running compositor\n" +
+        "  greeter           run the login screen that greetd starts\n" +
         "  attach SOCKET     run the desktop as a client of the compositor at SOCKET\n" +
         "  shortcut ACTION   ask the desktop to run a compositor shortcut\n"
     )
@@ -27,6 +28,7 @@ fn roleOf(invoked String) String {
 fn dispatch(role String, args texts.List, first i32) i32 {
     if role == "compositor" return runCompositor()
     if role == "desktop" return runDesktop()
+    if role == "greeter" return runGreeter()
     if role == "attach" {
         if args.Len() <= first return usage()
         return runAttached(args.At(first))

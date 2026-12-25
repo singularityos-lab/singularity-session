@@ -9,11 +9,11 @@ The session program and compositor configuration for the Singularity Desktop.
 `singularity-session` is one program with three names, installed as links:
 
 - `singularity-labwc-session` is the entry point a display manager runs. It
-  starts `labwc` (wrapped by `gdm-wayland-session` under GDM, or by
+  starts `sinty-compositor`, based on labwc (wrapped by `gdm-wayland-session` under GDM, or by
   `dbus-run-session` when there is no session bus) with the desktop session
   as its startup command. A compositor that fails within 30 seconds is
   started again with software rendering, then in Safe Mode.
-- `singularity-desktop-session` is started by `labwc`. It prepares the
+- `singularity-desktop-session` is started by the compositor. It prepares the
   environment, starts the polkit agent, `ush-broker`, the portal and
   `singularity-session.target`, and keeps the shell running.
 - `singularity-shortcut ACTION` passes a compositor key binding to the shell.

@@ -164,7 +164,7 @@ fn runCompositor() i32 {
     discard sysfiles.MakeDirectories(state)
     const log = state + "/labwc.log"
     rotate(log)
-    const labwc = layout.Program(settings, "labwc", "SINGULARITY_LABWC_BINARY")
+    const labwc = layout.Program(settings, "sinty-compositor", "SINGULARITY_LABWC_BINARY")
     const desktop = layout.DesktopSession(settings)
     var binaries = texts.NewList()
     binaries.Append(text.Copy(labwc))

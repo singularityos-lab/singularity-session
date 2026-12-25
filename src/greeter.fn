@@ -33,7 +33,7 @@ fn runGreeter() i32 {
     const layout = currentLayout()
     var settings = processEnvironment()
     greeterEnvironment(&settings, layout)
-    const labwc = layout.Program(settings, "labwc", "SINGULARITY_LABWC_BINARY")
+    const labwc = layout.Program(settings, "sinty-compositor", "SINGULARITY_LABWC_BINARY")
     const greeter = layout.Program(settings, "singularity-greeter", "SINGULARITY_GREETER_BINARY")
     const chosen = "/var/lib/singularity/login-screen/labwc"
     var configuration = ""

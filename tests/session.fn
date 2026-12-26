@@ -235,3 +235,12 @@ test "a desktop in /usr leaves the library path alone" {
     libraryPath(&settings, LayoutAt("/opt/local/bin/singularity-session", ""))
     expect(settings.Get("LD_LIBRARY_PATH") == "/opt/local/lib")
 }
+
+test "an empty display is no display" {
+    var settings = sysfiles.NoSettings()
+    settings.Set("WAYLAND_DISPLAY", "")
+    settings.Set("DISPLAY", ":0")
+    forgetEmptyDisplays(&settings)
+    expect(!text.Contains(environmentBlock(settings), "WAYLAND_DISPLAY="))
+    expect(settings.Get("DISPLAY") == ":0")
+}

@@ -21,6 +21,15 @@ fn privateRuntime(&settings sysfiles.Settings) void {
     settings.Set("XDG_RUNTIME_DIR", fallback)
 }
 
+fn forgetEmptyDisplays(&settings sysfiles.Settings) void {
+    if settings.Get("WAYLAND_DISPLAY") == "" {
+        settings.Unset("WAYLAND_DISPLAY")
+    }
+    if settings.Get("DISPLAY") == "" {
+        settings.Unset("DISPLAY")
+    }
+}
+
 fn compositorEnvironment(&settings sysfiles.Settings, layout Layout) void {
     prepend(&settings, "PATH", layout.Bin)
     libraryPath(&settings, layout)
@@ -28,6 +37,7 @@ fn compositorEnvironment(&settings sysfiles.Settings, layout Layout) void {
     settings.Set("GTK_USE_PORTAL", "1")
     settings.Set("XDG_CURRENT_DESKTOP", "Singularity")
     privateRuntime(&settings)
+    forgetEmptyDisplays(&settings)
     const drivers = cardDrivers("")
     var index = 0
     while index < drivers.Len() {

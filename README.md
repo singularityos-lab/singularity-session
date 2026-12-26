@@ -1,10 +1,10 @@
-# Singularity Session
+# Sinty Session
 
 > [!IMPORTANT]
 > Report bugs and request features in the
-> [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
+> [Sinty Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
 
-The session program and compositor configuration for the Singularity Desktop.
+The session program and compositor configuration for the Sinty Desktop.
 
 `singularity-session` is one program with three names, installed as links:
 

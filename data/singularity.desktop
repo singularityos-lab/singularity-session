@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=Singularity
-Comment=Singularity Desktop
+Name=Sinty Desktop
+Comment=Panel, dock, overview and apps
 Exec=singularity-session compositor
 TryExec=singularity-desktop
 Type=Application

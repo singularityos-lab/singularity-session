@@ -1,5 +1,5 @@
 [Unit]
-Description=Singularity login screen
+Description=Sinty login screen
 Documentation=https://github.com/singularityos-lab/singularity-session
 After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
 Conflicts=getty@tty1.service
